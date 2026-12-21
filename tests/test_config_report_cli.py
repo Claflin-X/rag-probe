@@ -41,11 +41,14 @@ class ConfigReportCliTests(unittest.TestCase):
         self.assertEqual(self.run_cli('init').returncode, 2)
         self.assertEqual(self.run_cli('init', '--force').returncode, 0)
         for command in ('inspect','eval'):
+            for f in ('out.json','out.html'):
+                (self.root/f).unlink(missing_ok=True)
             args = [command, '--input', 'docs', '--out-json', 'out.json', '--out-html', 'out.html']
             if command == 'eval': args += ['--cases','eval_cases.jsonl']
             result = self.run_cli(*args); self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((self.root/'out.html').exists()); self.assertTrue(json.loads((self.root/'out.json').read_text(encoding='utf-8'))['chunks'])
         (self.root/'docs'/'nested').mkdir(); (self.root/'docs'/'nested'/'sample.md').write_text('same name',encoding='utf-8')
+        (self.root/'out.json').unlink()
         result = self.run_cli('inspect','--input','docs','--out-json','out.json'); self.assertEqual(result.returncode, 0, result.stderr)
         ids = [x['doc_id'] for x in json.loads((self.root/'out.json').read_text(encoding='utf-8'))['documents']]; self.assertEqual(ids, ['nested/sample.md','sample.md'])
         (self.root/'bad.json').write_text('{"eval":{"top_k":NaN}}',encoding='utf-8'); (self.root/'out.html').write_text('old',encoding='utf-8')
@@ -57,15 +60,16 @@ class ConfigReportCliTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             write_outputs([(first, 'new'), (bad, 'invalid')])
         self.assertEqual(first.read_text(encoding='utf-8'), 'old')
-        second = self.root / 'second.html'; second.write_text('old html', encoding='utf-8')
-        real_replace = os.replace
+        second = self.root / 'second.html'
+        real_link = os.link
         def fail_second(src, dst):
             if Path(dst) == second: raise OSError('simulated failure')
-            return real_replace(src, dst)
-        with patch('rag_probe.cli.os.replace', side_effect=fail_second):
+            return real_link(src, dst)
+        first.unlink()
+        with patch('rag_probe.cli.os.link', side_effect=fail_second):
             with self.assertRaises(OSError): write_outputs([(first, 'new'), (second, 'new html')])
-        self.assertEqual(first.read_text(encoding='utf-8'), 'old')
-        self.assertEqual(second.read_text(encoding='utf-8'), 'old html')
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
     def test_zipapp_four_plugins(self):
         plugin = self.root/'custom.py'
         plugin.write_text('''from rag_probe.models import BaseLoader, BaseSplitter, BaseTokenizer, BaseRetriever, Document\nfrom rag_probe.splitters import FixedSplitter\nclass Loader(BaseLoader):\n    extensions=(".custom",)\n    def load(self,path,*,doc_id=None): return Document(doc_id,str(path),path.read_text(encoding="utf-8"))\nclass Tokenizer(BaseTokenizer):\n    def tokenize(self,text): return text.lower().split()\n    def estimate_tokens(self,text): return len(text.split())\nclass Splitter(BaseSplitter):\n    def split(self,doc): return FixedSplitter({"chunk_size":100}).split(doc)\nclass Retriever(BaseRetriever):\n    def index(self,chunks): self.chunks=chunks\n    def search(self,query,top_k=5): return [(c.chunk_id,1.0) for c in self.chunks[:top_k]]\n''', encoding='utf-8')
@@ -81,13 +85,57 @@ class ConfigReportCliTests(unittest.TestCase):
         finally:
             os.chdir(old_cwd)
         self.assertEqual(type(c['tokenizer']).__name__, 'Tokenizer')
-        pyz=ROOT/'dist'/'rag-probe.pyz'; result=self.run_cli('pack','--out',pyz); self.assertEqual(result.returncode,0,result.stderr)
+        pyz=self.root/'candidate.pyz'; result=self.run_cli('pack','--out',pyz); self.assertEqual(result.returncode,0,result.stderr)
         with zipfile.ZipFile(pyz) as z:
             names=z.namelist(); self.assertIn('__main__.py',names); self.assertTrue(all(n == '__main__.py' or n == 'rag_probe/' or (n.startswith('rag_probe/') and n.endswith('.py')) for n in names), names)
         args=['eval','--input',self.root/'data.custom','--config',self.root/'conf.json','--cases',self.root/'cases.jsonl','--out-json',self.root/'result.json','--out-html',self.root/'result.html']
         first=self.run_cli(*args); self.assertEqual(first.returncode,0,first.stderr)
         result_json=(self.root/'result.json').read_bytes(); result_html=(self.root/'result.html').read_bytes()
+        (self.root/'result.json').unlink(); (self.root/'result.html').unlink()
         second=self.run_cli(*args,pyz=pyz); self.assertEqual(second.returncode,first.returncode,second.stderr)
         self.assertEqual(result_json,(self.root/'result.json').read_bytes()); self.assertEqual(result_html,(self.root/'result.html').read_bytes())
+        if os.environ.get('RAG_PROBE_VERIFY_DIST') == '1':
+            (self.root/'result.json').unlink(); (self.root/'result.html').unlink()
+            dist=self.run_cli(*args,pyz=ROOT/'dist'/'rag-probe.pyz'); self.assertEqual(dist.returncode,0,dist.stderr)
+            self.assertEqual(result_json,(self.root/'result.json').read_bytes()); self.assertEqual(result_html,(self.root/'result.html').read_bytes())
+
+class SecondRoundTests(ConfigReportCliTests):
+    def test_inspect_missing_embedding_key(self):
+        document=self.root/'doc.txt'; document.write_text('hello',encoding='utf-8')
+        cases=self.root/'cases.jsonl'; cases.write_text('{"query_id":"q","query":"hello","expected_substrings":["hello"]}\n',encoding='utf-8')
+        http={'type':'builtin:http_embedding','options':{'url':'http://127.0.0.1:1','model':'fake','headers':{'Authorization':'${RAG_PROBE_MISSING_KEY_TEST}'}}}
+        for spec in (http,{'type':'builtin:rrf','options':{'retrievers':[{'type':'builtin:bm25'},http]}}):
+            conf=self.root/'config.json'; conf.write_text(json.dumps({'retriever':spec}),encoding='utf-8')
+            with patch.dict(os.environ, {'RAG_PROBE_MISSING_KEY_TEST':''}):
+                a=self.run_cli('inspect','--input',document,'--config',conf)
+                b=self.run_cli('eval','--input',document,'--config',conf,'--cases',cases)
+            self.assertEqual(a.returncode,0,a.stderr); self.assertEqual(b.returncode,2)
+            self.assertNotIn('Bearer secret',b.stderr)
+
+    def test_compare_and_export(self):
+        from test_diff_exporter import report, row
+        a=report(row('down'),row('up',False),row('old',False))
+        b=report(row('down',False),row('up'),row('new'),k=5)
+        b['eval']['results'][2]['query']='</script><script>alert(1)</script>'
+        for name,data in [('a.json',a),('b.json',b)]: (self.root/name).write_text(json.dumps(data),encoding='utf-8')
+        result=self.run_cli('compare','--base','a.json','--cand','b.json','--out-json','diff.json','--out-html','diff.html')
+        self.assertEqual(result.returncode,0,result.stderr); self.assertIn('k_mismatch True',result.stdout)
+        diff=json.loads((self.root/'diff.json').read_text(encoding='utf-8'))
+        for group in ('regressed','improved','only_in_base','only_in_cand'): self.assertEqual(len(diff[group]),1)
+        page=(self.root/'diff.html').read_text(encoding='utf-8'); self.assertNotIn('<script>alert(1)',page); self.assertIn('&lt;/script&gt;',page)
+        self.assertNotIn('https://',page); self.assertNotIn('http://',page)
+        self.assertEqual(self.run_cli('compare','--base','a.json','--cand','b.json','--out-json','diff.json').returncode,2)
+        for field in ('doc','chunk'):
+            out=field+'.jsonl'; r=self.run_cli('export','--input','a.json','--out',out,'--id-field',field)
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertEqual(json.loads((self.root/out).read_text(encoding='utf-8').splitlines()[0])['retrieved_ids'], ['z','d'] if field=='doc' else list('abc'))
+            before=(self.root/out).read_bytes(); self.assertEqual(self.run_cli('export','--input','bad','--out',out).returncode,2); self.assertEqual((self.root/out).read_bytes(),before)
+
+    def test_report_details(self):
+        from test_diff_exporter import report, row
+        data=report(row('q')); data.update(documents=[],issues=[{'severity':'error','rule':'broken_table','doc_id':'a','chunk_id':'a','message':'</script>'}])
+        page=render_report(data)
+        for text in ('指标口径与排查参考','tabindex="0"','表格截断','1.0000','漏召目标','&lt;/script&gt;'): self.assertIn(text,page)
+        self.assertNotIn('http://',page); self.assertNotIn('https://',page)
 
 if __name__ == '__main__': unittest.main()

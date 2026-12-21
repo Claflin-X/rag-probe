@@ -1,1 +1,1 @@
-"""Offline RAG diagnostics, v0.1."""
+"""Offline RAG diagnostics, v0.2.0."""

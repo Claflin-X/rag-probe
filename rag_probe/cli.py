@@ -8,7 +8,9 @@ import tempfile
 import zipapp
 import shutil
 from .config import assemble_config, strict_json, positive
-from .html_report import atomic_write, render_report
+from .html_report import atomic_write, render_report, render_compare_html
+from .diff import compare_eval_files
+from .exporter import export_eval_file
 from .loaders import load_document, TextLoader, MarkdownLoader, HtmlLoader, DocxLoader
 from .linter import lint_chunks
 from .models import ConfigError, EvalCase
@@ -106,34 +108,29 @@ def pack(out):
 
 
 def write_outputs(outputs):
-    # Stage every output before touching an existing report; retain rollback copies.
-    staged, backups, committed = [], {}, []
+    # Hard-link staged files into place: link fails atomically if a target exists.
+    staged, committed = [], []
     try:
-        for target, content in outputs:
-            path = Path(target)
+        paths = [Path(target).resolve() for target, _ in outputs]
+        if len(set(paths)) != len(paths):
+            raise ConfigError('Output paths must differ')
+        for path, (_, content) in zip(paths, outputs):
             path.parent.mkdir(parents=True, exist_ok=True)
-            if path.exists() and not path.is_file():
-                raise ConfigError(f'Output is not a file: {path}')
+            if path.exists():
+                raise ConfigError(f'Output already exists: {path}')
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='', dir=path.parent, delete=False) as f:
                 staged.append((path, Path(f.name)))
                 f.write(content)
-            if path.exists():
-                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-                    backups[path] = Path(f.name)
-                shutil.copyfile(path, backups[path])
         for path, tmp in staged:
-            os.replace(tmp, path)
+            os.link(tmp, path)
             committed.append(path)
     except Exception:
         for path in reversed(committed):
-            if path in backups:
-                os.replace(backups[path], path)
-            else:
-                path.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
         raise
     finally:
-        for _, tmp in staged: tmp.unlink(missing_ok=True)
-        for tmp in backups.values(): tmp.unlink(missing_ok=True)
+        for _, tmp in staged:
+            tmp.unlink(missing_ok=True)
 
 
 def main(argv=None):
@@ -143,13 +140,33 @@ def main(argv=None):
     for name in ('inspect', 'eval'):
         p = subs.add_parser(name); p.add_argument('--input', required=True); p.add_argument('--config'); p.add_argument('--out-json'); p.add_argument('--out-html')
         if name == 'eval': p.add_argument('--cases', required=True); p.add_argument('--top-k', type=int)
+    p = subs.add_parser('compare'); p.add_argument('--base', required=True); p.add_argument('--cand', required=True); p.add_argument('--out-json'); p.add_argument('--out-html')
+    p = subs.add_parser('export'); p.add_argument('--input', required=True); p.add_argument('--out', required=True); p.add_argument('--id-field', choices=('doc', 'chunk'), default='doc')
     p = subs.add_parser('pack'); p.add_argument('--out', default='dist/rag-probe.pyz')
     args = parser.parse_args(argv)
     try:
         if args.command == 'init': init_demo(args.dir, args.force); return 0
         if args.command == 'pack': pack(args.out); return 0
+        if args.command == 'compare':
+            diff = compare_eval_files(args.base, args.cand)
+            outputs = []
+            if args.out_json: outputs.append((args.out_json, json.dumps(diff, ensure_ascii=False, indent=2, allow_nan=False) + '\n'))
+            if args.out_html: outputs.append((args.out_html, render_compare_html(diff)))
+            write_outputs(outputs)
+            print(f"退化 {len(diff['regressed'])} · 提升 {len(diff['improved'])} · k_mismatch {diff['k_mismatch']}")
+            return 0
+        if args.command == 'export':
+            target = Path(args.out).resolve()
+            if target.exists(): raise ConfigError(f'Output already exists: {target}')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+                staged = Path(tmp) / 'traces.jsonl'
+                count = export_eval_file(args.input, staged, id_field=args.id_field)
+                os.link(staged, target)
+            print(f'已导出 {count} 条轨迹')
+            return 0
         if args.out_json and args.out_html and Path(args.out_json).resolve() == Path(args.out_html).resolve(): raise ConfigError('Output paths must differ')
-        config = assemble_config(args.config)
+        config = assemble_config(args.config, include_retriever=args.command != 'inspect')
         top_k = positive(args.top_k, 'top_k') if args.command == 'eval' and args.top_k is not None else config['top_k']
         cases = cases_from_file(args.cases) if args.command == 'eval' else None
         data, chunks = diagnose(args.input, config)

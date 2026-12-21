@@ -1,14 +1,18 @@
-# rag-probe (v0.1.0)
+# rag-probe (v0.2.0)
 
-零第三方依赖、纯 Python 3.10+ 标准库实现的 RAG 文档切分体检、离线 BM25 检索评测与单文件 HTML 诊断报告工具。支持 4 类外部 `.py` 插件热挂载及单文件 `.pyz` 离线分发。
+零第三方依赖、纯 Python 3.10+ 标准库实现的 RAG 文档切分体检、混合检索评测、A/B 策略对比与离线单文件 HTML 诊断工具。支持 4 类外部 `.py` 插件热挂载、一键导出 `agent-gate` 标准轨迹及单文件 `.pyz` 离线分发。
 
 ## 核心特性
 
 - **零依赖单文件交付**：仅使用 Python 3.10+ 标准库，可打包为 `dist/rag-probe.pyz` 直接拷入离线环境运行，且打包后依然支持加载宿主机磁盘上的 4 类外部 `.py` 插件。
-- **开箱即用多格式加载**：内置 `.txt`、`.md`、`.html` 及纯标准库 `.docx` 解析（默认按 ZIP 解压总量 20 MiB 限流防炸），统一 LF 换行并保留精确原文字符偏移。
-- **切分策略与结构体检（Lint）**：内置 `fixed`、`recursive`、`markdown`（支持代码块与表格原子保护）三套切分器；自动检测断代码块、断表格、孤儿标题、偏移错位、超短/超长块与重复块。
-- **中文友好离线 BM25 评测**：内置 `cjk_bigram` 分词与确定性 BM25，支持按 `doc:`、`chunk:`、`substring:` 三种目标口径评估 `Hit@K`、`Mean Recall@K` 与 `MRR@K`。
-- **零外链单文件 HTML 报告**：输出自包含离线 HTML 诊断报告（严格转义防 XSS，原子替换写盘失败不覆盖旧文件），直观查看原文切分边界、告警与召回明细。
+- **开箱即用多格式加载**：内置 `.txt`、`.md`、`.html` 及纯标准库 `.docx` 解析（按 ZIP 全包解压总量 20 MiB 限流防炸），统一 LF 换行并严守原文字符偏移不变量。
+- **切分策略与结构体检（Lint）**：内置 `fixed`、`recursive`、`markdown`（代码块与表格原子保护）三套切分器；自动检测断代码块、断表格、孤儿标题、偏移错位、超短/超长块与重复块。
+- **离线 BM25 + HTTP Embedding + RRF 混合检索**：
+  - `builtin:bm25`：内置 `cjk_bigram` 分词与确定性排序，默认融合标题层级；
+  - `builtin:http_embedding`：纯标准库 `http.client` 对接任意 OpenAI 兼容 `/v1/embeddings`（显式禁止跟随 3xx 重定向），支持 `${ENV_VAR}` 密钥展开与本地 JSONL 向量缓存省费提速；
+  - `builtin:rrf`：支持将内置检索器与外部插件按权重做 Reciprocal Rank Fusion 融合。
+- **A/B 策略 Diff 与升级版单文件 HTML 报告**：零外部 CDN/字体，自带宽屏左右分栏原文高亮、三层指标说明（`?` 气泡 + 口径折叠栏 + 中文告警短标签）以及基线 vs 候选 A/B 退化/提升对照页。
+- **无缝对接 `agent-gate`**：通过 `export` 按 `doc`（默认）或 `chunk` 粒度导出 `agent-gate` 标准轨迹，打通“RAG 评测 → CI 确定性门禁”闭环。
 
 ---
 
@@ -20,7 +24,7 @@
 # 1. 生成最小演示项目（默认不覆盖已有文件，加 --force 允许覆盖）
 python -m rag_probe init --dir demo
 
-# 2. 对单文件或目录执行切分体检，并生成 JSON / 单文件 HTML 报告
+# 2. 切分与结构体检（不构造检索器，不强求 Embedding 环境变量）
 python -m rag_probe inspect \
   --input demo/docs \
   --config demo/rag-probe.config.json \
@@ -36,18 +40,26 @@ python -m rag_probe eval \
   --out-json demo/eval.json \
   --out-html demo/report.html
 
-# 4. 构建纯净单文件发布包
+# 4. 对比两套策略的 eval 报告（输出指标差值、Bad Case 分组与 A/B HTML）
+python -m rag_probe compare \
+  --base demo/eval_fixed.json \
+  --cand demo/eval_md.json \
+  --out-json demo/diff.json \
+  --out-html demo/compare.html
+
+# 5. 导出为 agent-gate 标准轨迹（默认按去重 doc_id，可选 --id-field chunk）
+python -m rag_probe export \
+  --input demo/eval.json \
+  --out demo/traces.jsonl \
+  --id-field doc
+
+# 6. 构建纯净单文件发布包
 python -m rag_probe pack --out dist/rag-probe.pyz
 ```
 
-## 配置与插件扩展
+## 混合检索与外部插件配置示例
 
-配置文件为严格 JSON，所有字段均可选；外部插件的相对 `path` 一律以配置文件所在目录为基准解析。
-
-- `loaders`：数组，追加或覆盖文档加载器（继承 `rag_probe.models.BaseLoader`）。
-- `tokenizer`：对象，默认 `builtin:cjk_bigram`（自定义插件继承 `BaseTokenizer`）。
-- `splitter`：对象，支持 `builtin:fixed` / `builtin:recursive` / `builtin:markdown` 或插件（继承 `BaseSplitter`）。
-- `retriever`：对象，默认 `builtin:bm25`（自定义插件继承 `BaseRetriever`）。
+配置文件为严格 JSON；所有外部插件的相对 path 与 cache_path 均以配置文件所在目录为基准解析。
 
 ```json
 {
@@ -72,9 +84,33 @@ python -m rag_probe pack --out dist/rag-probe.pyz
     }
   },
   "retriever": {
-    "type": "builtin:bm25",
+    "type": "builtin:rrf",
     "options": {
-      "include_heading_path": true
+      "rrf_k": 60,
+      "candidate_k": 20,
+      "retrievers": [
+        {
+          "type": "builtin:bm25",
+          "weight": 1.0,
+          "options": {
+            "include_heading_path": true
+          }
+        },
+        {
+          "type": "builtin:http_embedding",
+          "weight": 1.2,
+          "options": {
+            "url": "http://127.0.0.1:11434/v1/embeddings",
+            "model": "bge-m3",
+            "headers": {
+              "Authorization": "Bearer ${EMBED_API_KEY}"
+            },
+            "cache_path": "cache/embeddings.jsonl",
+            "batch_size": 32,
+            "timeout_s": 30
+          }
+        }
+      ]
     }
   },
   "lint": {
@@ -87,15 +123,19 @@ python -m rag_probe pack --out dist/rag-probe.pyz
 }
 ```
 
-## 边界与注意事项
+运行 inspect 时不会装配检索器，也不要求设置 `${EMBED_API_KEY}`；运行 eval 且启用 http_embedding 时缺失或为空会返回退出码 2，且严禁将展开后的密钥写入报错、日志或缓存。向量缓存按 (model, sha256(text)) 区分；切换同名模型服务时请指定不同的 cache_path。
 
-- **仅加载可信本地插件**：外部 `.py` 插件在当前进程执行，拥有与主进程相同的权限，无进程级沙箱。
-- **文档 ID 约定**：单文件输入默认以文件主名为 `doc_id`，目录扫描统一使用相对根目录的 POSIX 路径作为唯一 `doc_id`。
-- **PDF 与向量检索定位**：内核不内置 PDF 二进制解析与本地模型推理；PDF 建议经由外部工具转 Markdown 或通过 `BaseLoader` 插件接入；HTTP Embedding、RRF 混合检索、A/B 策略 Diff 与 `agent-gate` 导出规划在 v0.2。
-- **当前验证范围**：已在 Windows Python 3.13.14 通过全量 26 项单元测试与四类包外插件 `.pyz` 隔离验收；其他 Python 版本与真实大规模业务语料尚未实机验证。
+## 安全边界与注意事项
+
+仅加载可信本地插件与可信地址：4 类外部 .py 插件在当前进程执行，无进程级沙箱；启用 http_embedding 会向配置地址发送文本块与查询，仅面向可信服务使用（默认拒绝 3xx 重定向）。文档与评测口径：目录扫描以相对根目录的 POSIX 路径作为 doc_id，单文件以主名作为 doc_id；评测目标按 doc:、chunk:、substring: 区分；PDF 解析建议经外部工具转 Markdown 或通过 BaseLoader 插件接入。验证范围：已在 Windows Python 3.13.14 通过全量 52 项单元测试、四类包外插件 .pyz 隔离验收及单文件 HTML 浏览器验证；Python 3.10、真实远程 Embedding 服务/TLS、跨进程缓存并发写及大规模真实业务语料尚未实机验证。
 
 ## 自检测试
 
 ```bash
+# 仅跑临时打包隔离测试（不触碰 dist/）
+python -m unittest discover -s tests -v
+
+# 同时直接校验已有发布包 dist/rag-probe.pyz
+set RAG_PROBE_VERIFY_DIST=1
 python -m unittest discover -s tests -v
 ```
