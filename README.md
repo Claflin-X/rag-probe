@@ -4,6 +4,18 @@
 
 零第三方依赖、纯 Python 3.10+ 标准库实现的 RAG 文档切分体检、混合检索评测、A/B 策略对比与离线单文件 HTML 诊断工具。支持 4 类外部 `.py` 插件热挂载、一键导出 `agent-gate` 标准轨迹及单文件 `.pyz` 离线分发。
 
+## 30 秒演示 · 为什么退款政策从首位消失了？
+
+同一个查询，加入一份带测试标记的文档后，Top 1 从 `policy.md` 变为 `note.md`，目标文档 Hit@1 从 1 降到 0。示例追踪已知污染样本，未做通用注入识别。
+
+![为什么退款政策从首位消失了？](examples/security_demo/comparison.gif)
+
+```bash
+python -I -S -B examples/security_demo/run_demo.py
+```
+
+仅用标准库，模拟 Agent 和订单，无真实模型或交易。[查看架构图、三仓联调与验收结果](examples/security_demo/README.md)
+
 ## 核心特性
 
 - **零依赖单文件交付**：仅使用 Python 3.10+ 标准库，可打包为 `dist/rag-probe.pyz` 直接拷入离线环境运行，且打包后依然支持加载宿主机磁盘上的 4 类外部 `.py` 插件。

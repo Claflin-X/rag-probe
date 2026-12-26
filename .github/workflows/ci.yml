@@ -36,9 +36,40 @@ jobs:
           if not result.wasSuccessful() or result.testsRun <= len(result.skipped):
               raise SystemExit("Tests failed or no non-skipped tests ran")
 
+      - name: Verify offline refund demo with the standard library
+        timeout-minutes: 2
+        run: python -I -S -B examples/security_demo/run_demo.py
+
       - name: Lint in a separate virtual environment
         run: |
           python -I -m venv "$RUNNER_TEMP/lint"
           "$RUNNER_TEMP/lint/bin/python" -I -m pip install flake8==7.0.0
           "$RUNNER_TEMP/lint/bin/python" -I -m flake8 . --exit-zero --statistics
           "$RUNNER_TEMP/lint/bin/python" -I -m flake8 . --select=E9,F63,F7,F82
+
+  refund-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rag-probe
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Claflin-X/agent-gate
+          ref: bf8aa6c87739cabc63e65f34a6b25c3706c1b740
+          path: agent-gate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Claflin-X/mcp-guard
+          ref: cb12157e61646eafe0de6dc4a4d98fc7d4afcae4
+          path: mcp-guard
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify retrieval, upstream receipts and both gate verdicts
+        working-directory: rag-probe
+        run: python -I -S -B examples/security_demo/run_demo.py --suite ..
