@@ -1,5 +1,7 @@
 # rag-probe (v0.2.0)
 
+[![Python CI](https://github.com/Claflin-X/rag-probe/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Claflin-X/rag-probe/actions/workflows/ci.yml)
+
 零第三方依赖、纯 Python 3.10+ 标准库实现的 RAG 文档切分体检、混合检索评测、A/B 策略对比与离线单文件 HTML 诊断工具。支持 4 类外部 `.py` 插件热挂载、一键导出 `agent-gate` 标准轨迹及单文件 `.pyz` 离线分发。
 
 ## 核心特性
